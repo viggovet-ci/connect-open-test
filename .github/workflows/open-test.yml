@@ -97,3 +97,138 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: windows-open, path: open.png, if-no-files-found: ignore }
+  # The self-update proof (#2410): the signed FROM build, installed and running, updates itself to TO from the public
+  # feed, by the button and by closing the window. Unpaired, no account. TO is published only after the step
+  # "FROM is installed and running" is green in both jobs.
+  windows-update:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { route: [button, close] } }
+    env:
+      FROM: 0.1.6
+      TO: 0.1.7
+      FROM_SHA256: 3c3d78e19b317ba09bb4b5dc563660d137d61a62ad297743573757877cc31a19
+      ROUTE: ${{ matrix.route }}
+    steps:
+      - name: Install FROM
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = [uri]::EscapeDataString("viggoVet Connect Setup $env:FROM.exe")
+          Invoke-WebRequest "$($env:FEED_URL.TrimEnd('/'))/$name" -OutFile setup.exe
+          if ((Get-FileHash setup.exe -Algorithm SHA256).Hash -ne $env:FROM_SHA256) { throw 'sha256 differs' }; 'sha256 matches'
+          $sig = Get-AuthenticodeSignature setup.exe; "signature $($sig.Status), $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'signature not valid' }
+          Start-Process .\setup.exe -ArgumentList '/S' -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1
+          "EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          (Get-CimInstance Win32_OperatingSystem).Caption
+      - name: Write the driver
+        shell: bash
+        run: |
+          cat > drive.mjs <<'JS'
+          import assert from "node:assert/strict";
+          import { execFileSync, spawn } from "node:child_process";
+          import { setTimeout as sleep } from "node:timers/promises";
+          const { EXE, FROM, TO, ROUTE } = process.env, feed = process.env.FEED_URL.replace(/\/$/, "");
+          const missing = feed + "/missing-connect-help-2410";
+          const log = (...a) => console.log(new Date().toISOString(), ...a);
+          const ps = (script) => execFileSync("pwsh", ["-NoProfile", "-Command", "$ErrorActionPreference='Stop';" + script], { encoding: "utf8" }).trim();
+          const until = async (what, check, seconds) => {
+            for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(500)) {
+              const v = await check();
+              if (v) return v;
+            }
+            throw Error("timed out: " + what);
+          };
+          const onDisk = () => ps("(Get-Item $env:EXE).VersionInfo.ProductVersion").match(/^\d+\.\d+\.\d+/)[0];
+          // The main process: Chromium's helpers carry --type=.
+          const pid = () => Number(ps("(Get-CimInstance Win32_Process -Filter \"Name='viggoVet Connect.exe'\" | Where-Object { $_.ExecutablePath -eq $env:EXE -and $_.CommandLine -notlike '*--type=*' } | Select-Object -First 1).ProcessId") || 0);
+          const kill = async () => {
+            ps("Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force");
+            await until("exit", () => !pid(), 20);
+          };
+          const shot = (name) => ps(`Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+            [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $bmp.Save("$PWD\\proof-${name}.png")`);
+
+          async function launch() {
+            await kill();
+            spawn(EXE, ["--remote-debugging-port=9222"], { detached: true, stdio: "ignore", env: { ...process.env, VIGGOVET_HELP_URL: missing } }).unref();
+            const page = await until("window", () => fetch("http://127.0.0.1:9222/json/list").then((r) => r.json())
+              .then((l) => l.find((t) => t.type === "page" && t.url.endsWith("/renderer/index.html")), () => null), 30);
+            const ws = new WebSocket(page.webSocketDebuggerUrl);
+            await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
+            let id = 0;
+            const run = (expression) => new Promise((ok, no) => {
+              const n = ++id;
+              const late = setTimeout(() => no(Error("no answer: " + expression)), 15000);
+              const answer = ({ data }) => {
+                const m = JSON.parse(data);
+                if (m.id !== n) return;
+                clearTimeout(late); ws.removeEventListener("message", answer);
+                m.error || m.result.exceptionDetails ? no(Error("failed: " + expression)) : ok(m.result.result.value);
+              };
+              ws.addEventListener("message", answer);
+              ws.send(JSON.stringify({ id: n, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
+            });
+            await until("setup screen", () => run("!!window.connect && !!document.querySelector('[data-testid=pair]')"), 15);
+            return { run, close: () => ws.close() };
+          }
+
+          /** The version on disk and in the running app, sign-in start, Help on a 404, and keep-awake. */
+          async function check(version) {
+            const ui = await launch();
+            const running = (await ui.run("navigator.userAgent")).match(/viggovet-?connect\/([\d.]+)/i)?.[1];
+            log("on disk", onDisk(), "running", running, "PID", pid());
+            assert.equal(onDisk(), version); assert.equal(running, version);
+            const atLogin = () => ui.run("connect.atLogin().then((r) => r.ok)");
+            log("start at sign-in, as found:", await atLogin());
+            if (version === FROM) await ui.run("connect.setAtLogin(true)"); // the screen's own call, made on Continue
+            assert.equal(await atLogin(), true); log("start at sign-in: true");
+            assert.equal((await fetch(missing, { method: "HEAD" })).status, 404);
+            assert.equal(await ui.run("connect.helpThere().then((r) => r.ok)"), false);
+            assert.equal(await ui.run("document.querySelector('[data-testid=help]').hidden"), true); log("help page 404: Help hidden");
+            const awake = ps("powercfg /requests").split(/\r?\n/).filter((l) => /viggoVet Connect\.exe/i.test(l));
+            log("power requests:", awake.length); assert(awake.length, "no keep-awake request");
+            return ui;
+          }
+
+          const phase = process.argv[2];
+          if (phase === "from") {
+            (await check(FROM)).close(); shot("1-from");
+          } else if (phase === "wait") {
+            await until("TO on the feed", async () => new RegExp(`^version: ${TO.replaceAll(".", "\\.")}\\s*$`, "m")
+              .test(await (await fetch(feed + "/latest.yml", { cache: "no-store" })).text()), 2400);
+            log("the feed says", TO);
+          } else if (phase === "update") {
+            // The app checks at start, then every four hours: start the installed FROM again rather than wait.
+            const ui = await launch(), old = pid();
+            log("running", onDisk(), "PID", old); assert.equal(onDisk(), FROM);
+            await until("the update offer", () => ui.run("document.querySelector('[data-testid=restart-to-update]').getClientRects().length > 0"), 900);
+            shot("2-ready"); log("update downloaded, still", onDisk());
+            if (ROUTE === "button") await ui.run("void document.querySelector('[data-testid=restart-to-update]').click()").catch(() => {});
+            else assert.equal(ps(`(Get-Process -Id ${old}).CloseMainWindow()`), "True");
+            log("route:", ROUTE);
+            const now = await until("the restart", () => { const p = pid(); return p && p !== old && p; }, 240);
+            assert.equal(onDisk(), TO); log("restarted by the installer:", onDisk(), "PID", old, "->", now);
+            const signature = ps("(Get-AuthenticodeSignature $env:EXE).Status");
+            log("signature", signature); assert.equal(signature, "Valid");
+            await sleep(5000); assert.equal(pid(), now); shot("3-restarted");
+          } else {
+            (await check(TO)).close(); shot("4-to");
+          }
+          process.exit(0);
+          JS
+          node --version && node --check drive.mjs
+      - name: FROM is installed and running
+        run: node drive.mjs from
+      - name: Wait for TO on the feed
+        run: node drive.mjs wait
+      - name: Update and restart
+        run: node drive.mjs update
+      - name: TO after the update
+        run: node drive.mjs to
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: "windows-update-${{ matrix.route }}", path: proof-*.png, if-no-files-found: ignore }
