@@ -8,6 +8,8 @@
 # Connect reads. It holds the unpacked feed-exe.tar and feed-dmg.tar of the build under test, and the earlier
 # installers under their package names (viggovet-connect-<version>.exe and .dmg).
 name: open-test
+# Handing out reads from this title which installers passed (scripts/open-test-remote.mjs).
+run-name: open-test ${{ inputs.exe_sha256 }} ${{ inputs.dmg_sha256 }}
 on:
   workflow_dispatch:
     inputs:
@@ -22,6 +24,14 @@ on:
       dmg_sha256:
         description: 'sha256 of viggovet-connect-<version>.dmg'
         required: true
+        type: string
+      windows_from:
+        description: 'The version the Windows update starts from, as <version>-<commit> (0.1.6 cannot update itself)'
+        default: 0.1.8-0fa9dd16
+        type: string
+      windows_from_sha256:
+        description: 'sha256 of its installer'
+        default: c5a1e1903e4faeba70e8a256f5fcfecdbd4607426eed49c2ab2230beacd6b3dc
         type: string
 permissions:
   contents: read
@@ -117,8 +127,9 @@ jobs:
           path: mac-*.png
           if-no-files-found: warn
 
-  # From each version a clinic may have (Windows never got 0.1.7) to this one.
-  update-windows:
+  # 0.1.6 on Windows refuses every update (#2453 57583), so a clinic that has it installs this version over it, once,
+  # while the old one runs.
+  install-over-windows:
     runs-on: windows-latest
     defaults:
       run:
@@ -126,6 +137,43 @@ jobs:
     env:
       FROM: 0.1.6-3b99b495
       FROM_SHA: 3c3d78e19b317ba09bb4b5dc563660d137d61a62ad297743573757877cc31a19
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download both versions
+        run: |
+          $feed = $env:FEED_URL.TrimEnd('/')
+          function Get-File($from, $to, $sha) {
+            Invoke-WebRequest "$feed/$([uri]::EscapeDataString($from))" -OutFile $to
+            if ($sha -and (Get-FileHash $to -Algorithm SHA256).Hash -ne $sha) { throw "FAIL: the sha256 of $to differs" }
+          }
+          Get-File "viggovet-connect-$env:FROM.exe" old.exe $env:FROM_SHA
+          Get-File latest.yml latest.yml
+          Get-File ([regex]::Match((Get-Content -Raw latest.yml), '(?m)^path: (.+)$').Groups[1].Value.Trim()) new.exe '${{ inputs.exe_sha256 }}'
+      - name: Install the new version over the running old one, then the open test
+        run: |
+          Start-Process -Wait .\old.exe -ArgumentList '/S'
+          $app = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1).FullName
+          if (-not (Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue)) { Start-Process $app }
+          Start-Sleep 5
+          Start-Process -Wait .\new.exe -ArgumentList '/S'
+          $wanted = [regex]::Match((Get-Content -Raw latest.yml), '(?m)^version: (.+)$').Groups[1].Value.Trim()
+          $now = (Get-Item $app).VersionInfo.ProductVersion
+          "installed: $now, wanted: $wanted"
+          if (-not $now.StartsWith($wanted)) { throw 'FAIL: the old version is still there' }
+          Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Wait-Process 'viggoVet Connect' -ErrorAction SilentlyContinue
+          ./scripts/open-test.ps1 $app
+
+  # From an earlier Windows version that carries the right signer's name; 0.1.8-0fa9dd16 is the first.
+  update-windows:
+    if: inputs.windows_from != ''
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      FROM: ${{ inputs.windows_from }}
+      FROM_SHA: ${{ inputs.windows_from_sha256 }}
     steps:
       - uses: actions/checkout@v7
       - name: Download the earlier version and the new one's feed
@@ -157,6 +205,8 @@ jobs:
             sha: 6d27306090247deffabd9c6b7971a32dd6fdb977f44253fdd8c6f119bf4096f7
           - from: 0.1.7-cd6c8a42
             sha: 9434a366c8bb6e4820f8de91c0fc2ed421920e29ac3e0563d790d63d872fc524
+          - from: 0.1.8-0fa9dd16
+            sha: 3eef27979b17ecee384460200751af7af0debce94c06aaa44707cd692f368362
     runs-on: macos-15
     env:
       FROM: ${{ matrix.from }}
