@@ -1,234 +1,182 @@
-# Timed first open of the published viggoVet Connect build (#1687). Downloads only the public build from the feed
-# (the feed_url input, never a literal host), checks its sha512 and signature, opens it, and fails if the first
-# window (Mac: its drawn content) takes longer than OPEN_LIMIT_SECONDS. No code lives here.
+# The clean-machine open test on GitHub's hosted runners (the CTO, #1687): a real Intel Mac (macos-15-intel), Apple
+# silicon (macos-15) and Windows (windows-latest, Windows Server 2025). Each run is a fresh VM, so a clean user.
+# Then an earlier release, installed on another fresh VM, must take the new version by itself (scripts/update-test.mjs).
+# devops copies this file to .github/workflows/, and scripts/open-test.{sh,ps1} and scripts/update-test.mjs to scripts/, in viggovet-ci's public
+# repository, and runs it by hand. Only signed builds come in: the installer must match the sha256 given, and its
+# signature (Authenticode; Gatekeeper and the notarization ticket) must be valid before it is opened.
+# No secret (the PM's 57296): everything comes from a test folder on our public download address, which no installed
+# Connect reads. It holds the unpacked feed-exe.tar and feed-dmg.tar of the build under test, and the earlier
+# installers under their package names (viggovet-connect-<version>.exe and .dmg).
 name: open-test
 on:
   workflow_dispatch:
     inputs:
-      feed_url: { description: "Update feed base URL (holds latest.yml and latest-mac.yml)", required: true, type: string }
-permissions: { contents: read }
+      feed_url:
+        description: 'The test folder, never the address installed apps read'
+        required: true
+        type: string
+      exe_sha256:
+        description: 'sha256 of viggovet-connect-<version>.exe'
+        required: true
+        type: string
+      dmg_sha256:
+        description: 'sha256 of viggovet-connect-<version>.dmg'
+        required: true
+        type: string
+permissions:
+  contents: read
 env:
   FEED_URL: ${{ inputs.feed_url }}
-  OPEN_LIMIT_SECONDS: "5"
+
 jobs:
-  mac:
-    strategy: { fail-fast: false, matrix: { runner: [macos-15-intel, macos-15] } }
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Download, verify, install
-        run: |
-          set -euo pipefail
-          feed=${FEED_URL%/}; curl -sSf "$feed/latest-mac.yml" -o feed.yml
-          name=$(sed -n -E 's/^ *- url: (.*\.dmg)$/\1/p' feed.yml); sum=$(grep -A1 -F "url: $name" feed.yml | sed -n -E 's/^ *sha512: //p')
-          echo "version $(sed -n 's/^version: //p' feed.yml), $name"
-          curl -sSf "$feed/$(printf %s "$name" | sed 's/ /%20/g')" -o app.dmg
-          [ "$(openssl dgst -sha512 -binary app.dmg | base64)" = "$sum" ] && echo "sha512 matches the feed"
-          mnt=$(hdiutil attach -nobrowse app.dmg | awk -F'\t' '/Volumes/{print $NF}')
-          cp -R "$mnt"/*.app /Applications/ && hdiutil detach "$mnt" >/dev/null
-          app=$(ls -d /Applications/viggoVet\ Connect*.app); echo "APP=$app" >> "$GITHUB_ENV"
-          spctl -a -vv "$app" 2>&1
-      - name: Timed open (first window, then content drawn)
-        run: |
-          set -euo pipefail
-          cat > win.swift <<'S'
-          import CoreGraphics
-          let pid = Int(CommandLine.arguments[1])!
-          let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-          let w = list.filter { ($0[kCGWindowOwnerPID as String] as? Int) == pid && ($0[kCGWindowLayer as String] as? Int) == 0 }
-          print(w.first?[kCGWindowNumber as String] as? Int ?? 0)
-          S
-          # Share of non-white pixels below the title bar of an uncompressed 24/32-bit BMP (no image library needed).
-          cat > drawn.py <<'P'
-          import struct, sys
-          b = open(sys.argv[1], 'rb').read(); off, w, h, bpp = struct.unpack_from('<I', b, 10)[0], *struct.unpack_from('<iiH', b, 18)[:2], struct.unpack_from('<H', b, 28)[0]
-          h, step, row = abs(h), bpp // 8, ((bpp // 8) * w + 3) & ~3
-          px = [b[off + y * row + x * step: off + y * row + x * step + 3] for y in range(0, int(h * 0.85), 4) for x in range(0, w, 4)]
-          print(round(sum(1 for p in px if min(p) < 235) / max(len(px), 1), 4))
-          P
-          swiftc -O win.swift -o win
-          now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
-          t0=$(now); open "$APP"; wid=0; t1=""; t2=""
-          for _ in $(seq 300); do
-            pid=$(pgrep -nf "$APP/Contents/MacOS/" || true)
-            [ -n "$pid" ] && wid=$(./win "$pid")
-            if [ "$wid" != 0 ]; then
-              [ -n "$t1" ] || t1=$(now)
-              screencapture -x -o -l "$wid" -t bmp w.bmp 2>/dev/null && [ "$(echo "$(python3 drawn.py w.bmp) > 0.01" | bc)" = 1 ] && { t2=$(now); break; }
-            fi
-            sleep 0.1
-          done
-          screencapture -x open.png
-          s1=$( [ -n "$t1" ] && echo "$t1 - $t0" | bc || echo none ); s2=$( [ -n "$t2" ] && echo "$t2 - $t0" | bc || echo none )
-          echo "$(date -u +%FT%TZ) first window after ${s1}s, content drawn after ${s2}s (limit ${OPEN_LIMIT_SECONDS}s, on content drawn)"
-          [ -n "$t2" ] && [ "$(echo "$s2 <= $OPEN_LIMIT_SECONDS" | bc)" = 1 ]
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with: { name: "${{ matrix.runner }}-open", path: open.png, if-no-files-found: ignore }
   windows:
     runs-on: windows-latest
-    steps:
-      - name: Download, verify, install, timed open
+    defaults:
+      run:
         shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the signed installer and check it
+        env:
+          SHA: ${{ inputs.exe_sha256 }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $feed = $env:FEED_URL.TrimEnd('/'); $yml = (Invoke-WebRequest "$feed/latest.yml").Content
-          $name = [regex]::Match($yml, '(?m)^path: (.+)$').Groups[1].Value.Trim()
-          $sum = [regex]::Match($yml, '(?m)^sha512: (.+)$').Groups[1].Value.Trim()
-          "version $([regex]::Match($yml, '(?m)^version: (.+)$').Groups[1].Value), $name"
-          Invoke-WebRequest "$feed/$([uri]::EscapeDataString($name))" -OutFile setup.exe
-          $h = [Convert]::ToBase64String([Security.Cryptography.SHA512]::Create().ComputeHash([IO.File]::ReadAllBytes("$PWD\setup.exe")))
-          if ($h -ne $sum) { throw "sha512 differs from the feed" }; "sha512 matches the feed"
-          $sig = Get-AuthenticodeSignature setup.exe; "signature $($sig.Status), $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw "signature not valid" }
-          Start-Process .\setup.exe -ArgumentList '/S' -Wait
-          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1
-          Get-Process | Where-Object { $_.Path -eq $exe.FullName } | Stop-Process -Force -ErrorAction SilentlyContinue
-          $sw = [Diagnostics.Stopwatch]::StartNew(); $p = Start-Process $exe.FullName -PassThru
-          while ($sw.Elapsed.TotalSeconds -lt 30) {
-            $w = Get-Process | Where-Object { $_.Path -eq $exe.FullName -and $_.MainWindowHandle -ne 0 }
-            if ($w) { break }; Start-Sleep -Milliseconds 100
-          }
-          $s = [math]::Round($sw.Elapsed.TotalSeconds, 3)
+          $feed = $env:FEED_URL.TrimEnd('/')
+          function Get-File($from, $to) { Invoke-WebRequest "$feed/$([uri]::EscapeDataString($from))" -OutFile $to }
+          Get-File latest.yml latest.yml
+          Get-File ([regex]::Match((Get-Content -Raw latest.yml), '(?m)^path: (.+)$').Groups[1].Value.Trim()) setup.exe
+          if ((Get-FileHash setup.exe -Algorithm SHA256).Hash -ne $env:SHA) { throw 'FAIL: the sha256 differs' }
+          $sig = Get-AuthenticodeSignature setup.exe
+          "signature: $($sig.Status), $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw 'FAIL: not validly signed' }
+          Get-ComputerInfo OsName, OsVersion, OsArchitecture | Format-List
+      - name: Install as the user would, then the open test
+        run: |
+          Start-Process -Wait .\setup.exe -ArgumentList '/S'
+          $app = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1).FullName
+          "installed: $app"
+          Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Wait-Process 'viggoVet Connect' -ErrorAction SilentlyContinue
+          ./scripts/open-test.ps1 $app
+          "APP=$app" >> $env:GITHUB_ENV
+      - name: Screenshots (taskbar, Start menu)
+        continue-on-error: true
+        run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-          [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $bmp.Save("$PWD\open.png")
-          "$((Get-Date).ToUniversalTime().ToString('s'))Z first window after ${s}s (limit $env:OPEN_LIMIT_SECONDS s)"
-          if (-not $w -or $s -gt [double]$env:OPEN_LIMIT_SECONDS) { exit 1 }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with: { name: windows-open, path: open.png, if-no-files-found: ignore }
-  # The self-update proof (#2410): the signed FROM build, installed and running, updates itself to TO from the public
-  # feed, by the button and by closing the window. Unpaired, no account. TO is published only after the step
-  # "FROM is installed and running" is green in both jobs.
-  windows-update:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    strategy: { fail-fast: false, matrix: { route: [button, close] } }
-    env:
-      FROM: 0.1.6
-      TO: 0.1.7
-      FROM_SHA256: 3c3d78e19b317ba09bb4b5dc563660d137d61a62ad297743573757877cc31a19
-      ROUTE: ${{ matrix.route }}
+          function Shot($file) {
+            $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+            [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
+            $bmp.Save("$PWD\$file")
+          }
+          Start-Process $env:APP; Start-Sleep 5; Shot 'windows-taskbar.png'
+          [Windows.Forms.SendKeys]::SendWait('^{ESC}'); Start-Sleep 2
+          [Windows.Forms.SendKeys]::SendWait('viggoVet Connect'); Start-Sleep 3; Shot 'windows-start-menu.png'
+          Get-Process 'viggoVet Connect' | Stop-Process -Force
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-screenshots
+          path: windows-*.png
+          if-no-files-found: warn
+
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
     steps:
-      - name: Install FROM
+      - uses: actions/checkout@v7
+      - name: Download the notarized dmg and check it
+        env:
+          SHA: ${{ inputs.dmg_sha256 }}
+        run: |
+          set -o pipefail
+          file() { curl -fsS -o "$2" "${FEED_URL%/}/$(printf %s "$1" | sed 's/ /%20/g')"; }
+          file latest-mac.yml latest-mac.yml
+          file "$(sed -nE 's/^ *- url: (.*\.dmg)$/\1/p' latest-mac.yml)" connect.dmg
+          echo "$SHA  connect.dmg" | shasum -a 256 -c
+          uname -m; sw_vers
+      - name: Install as the user would, then the open test
+        run: |
+          app="/Applications/viggoVet Connect.app"
+          hdiutil attach -nobrowse -mountpoint /tmp/connect connect.dmg
+          ditto "/tmp/connect/viggoVet Connect.app" "$app"
+          hdiutil detach /tmp/connect
+          spctl -a -vv "$app"
+          xcrun stapler validate "$app"
+          sh scripts/open-test.sh "$app"
+      - name: Screenshots (Dock, Finder)
+        continue-on-error: true
+        run: |
+          open -n "/Applications/viggoVet Connect.app"; sleep 5; screencapture -x "mac-dock-${{ matrix.runner }}.png"
+          open -R "/Applications/viggoVet Connect.app"; sleep 3; screencapture -x "mac-finder-${{ matrix.runner }}.png"
+          pkill -f "/Applications/viggoVet Connect.app/Contents/MacOS/" || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac-screenshots-${{ matrix.runner }}
+          path: mac-*.png
+          if-no-files-found: warn
+
+  # From each version a clinic may have (Windows never got 0.1.7) to this one.
+  update-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
         shell: pwsh
+    env:
+      FROM: 0.1.6-3b99b495
+      FROM_SHA: 3c3d78e19b317ba09bb4b5dc563660d137d61a62ad297743573757877cc31a19
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the earlier version and the new one's feed
         run: |
-          $ErrorActionPreference = 'Stop'
-          $name = [uri]::EscapeDataString("viggoVet Connect Setup $env:FROM.exe")
-          Invoke-WebRequest "$($env:FEED_URL.TrimEnd('/'))/$name" -OutFile setup.exe
-          if ((Get-FileHash setup.exe -Algorithm SHA256).Hash -ne $env:FROM_SHA256) { throw 'sha256 differs' }; 'sha256 matches'
-          $sig = Get-AuthenticodeSignature setup.exe; "signature $($sig.Status), $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw 'signature not valid' }
-          Start-Process .\setup.exe -ArgumentList '/S' -Wait
-          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1
-          "EXE=$($exe.FullName)" >> $env:GITHUB_ENV
-          (Get-CimInstance Win32_OperatingSystem).Caption
-      - name: Write the driver
-        shell: bash
+          $feed = $env:FEED_URL.TrimEnd('/')
+          function Get-File($from, $to) { Invoke-WebRequest "$feed/$([uri]::EscapeDataString($from))" -OutFile $to }
+          Get-File "viggovet-connect-$env:FROM.exe" old.exe
+          if ((Get-FileHash old.exe -Algorithm SHA256).Hash -ne $env:FROM_SHA) { throw 'FAIL: the sha256 differs' }
+          New-Item -ItemType Directory feed | Out-Null
+          Get-File latest.yml feed/latest.yml
+          $new = [regex]::Match((Get-Content -Raw feed/latest.yml), '(?m)^path: (.+)$').Groups[1].Value.Trim()
+          Get-File $new "feed/$new"
+          if ((Get-FileHash "feed/$new" -Algorithm SHA256).Hash -ne '${{ inputs.exe_sha256 }}') { throw 'FAIL: not the installer under test' }
+      - name: Install the earlier version, then let it update
         run: |
-          cat > drive.mjs <<'JS'
-          import assert from "node:assert/strict";
-          import { execFileSync, spawn } from "node:child_process";
-          import { setTimeout as sleep } from "node:timers/promises";
-          const { EXE, FROM, TO, ROUTE } = process.env, feed = process.env.FEED_URL.replace(/\/$/, "");
-          const missing = feed + "/missing-connect-help-2410";
-          const log = (...a) => console.log(new Date().toISOString(), ...a);
-          const ps = (script) => execFileSync("pwsh", ["-NoProfile", "-Command", "$ErrorActionPreference='Stop';" + script], { encoding: "utf8" }).trim();
-          const until = async (what, check, seconds) => {
-            for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(500)) {
-              const v = await check();
-              if (v) return v;
-            }
-            throw Error("timed out: " + what);
-          };
-          const onDisk = () => ps("(Get-Item $env:EXE).VersionInfo.ProductVersion").match(/^\d+\.\d+\.\d+/)[0];
-          // The main process: Chromium's helpers carry --type=.
-          const pid = () => Number(ps("(Get-CimInstance Win32_Process -Filter \"Name='viggoVet Connect.exe'\" | Where-Object { $_.ExecutablePath -eq $env:EXE -and $_.CommandLine -notlike '*--type=*' } | Select-Object -First 1).ProcessId") || 0);
-          const kill = async () => {
-            ps("Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force");
-            await until("exit", () => !pid(), 20);
-          };
-          const shot = (name) => ps(`Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-            $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
-            [Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size); $bmp.Save("$PWD\\proof-${name}.png")`);
+          Start-Process -Wait .\old.exe -ArgumentList '/S'
+          $app = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1).FullName
+          Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Wait-Process 'viggoVet Connect' -ErrorAction SilentlyContinue
+          node scripts/update-test.mjs $app feed
+          if ($LASTEXITCODE) { throw 'FAIL: the update test' }
 
-          async function launch() {
-            await kill();
-            spawn(EXE, ["--remote-debugging-port=9222"], { detached: true, stdio: "ignore", env: { ...process.env, VIGGOVET_HELP_URL: missing } }).unref();
-            const page = await until("window", () => fetch("http://127.0.0.1:9222/json/list").then((r) => r.json())
-              .then((l) => l.find((t) => t.type === "page" && t.url.endsWith("/renderer/index.html")), () => null), 30);
-            const ws = new WebSocket(page.webSocketDebuggerUrl);
-            await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
-            let id = 0;
-            const run = (expression) => new Promise((ok, no) => {
-              const n = ++id;
-              const late = setTimeout(() => no(Error("no answer: " + expression)), 15000);
-              const answer = ({ data }) => {
-                const m = JSON.parse(data);
-                if (m.id !== n) return;
-                clearTimeout(late); ws.removeEventListener("message", answer);
-                m.error || m.result.exceptionDetails ? no(Error("failed: " + expression)) : ok(m.result.result.value);
-              };
-              ws.addEventListener("message", answer);
-              ws.send(JSON.stringify({ id: n, method: "Runtime.evaluate", params: { expression, awaitPromise: true, returnByValue: true } }));
-            });
-            await until("setup screen", () => run("!!window.connect && !!document.querySelector('[data-testid=pair]')"), 15);
-            return { run, close: () => ws.close() };
-          }
-
-          /** The version on disk and in the running app, sign-in start, Help on a 404, and keep-awake. */
-          async function check(version) {
-            const ui = await launch();
-            const running = (await ui.run("navigator.userAgent")).match(/viggovet-?connect\/([\d.]+)/i)?.[1];
-            log("on disk", onDisk(), "running", running, "PID", pid());
-            assert.equal(onDisk(), version); assert.equal(running, version);
-            const atLogin = () => ui.run("connect.atLogin().then((r) => r.ok)");
-            log("start at sign-in, as found:", await atLogin());
-            if (version === FROM) await ui.run("connect.setAtLogin(true)"); // the screen's own call, made on Continue
-            assert.equal(await atLogin(), true); log("start at sign-in: true");
-            assert.equal((await fetch(missing, { method: "HEAD" })).status, 404);
-            assert.equal(await ui.run("connect.helpThere().then((r) => r.ok)"), false);
-            assert.equal(await ui.run("document.querySelector('[data-testid=help]').hidden"), true); log("help page 404: Help hidden");
-            const awake = ps("powercfg /requests").split(/\r?\n/).filter((l) => /viggoVet Connect\.exe/i.test(l));
-            log("power requests:", awake.length); assert(awake.length, "no keep-awake request");
-            return ui;
-          }
-
-          const phase = process.argv[2];
-          if (phase === "from") {
-            (await check(FROM)).close(); shot("1-from");
-          } else if (phase === "wait") {
-            await until("TO on the feed", async () => new RegExp(`^version: ${TO.replaceAll(".", "\\.")}\\s*$`, "m")
-              .test(await (await fetch(feed + "/latest.yml", { cache: "no-store" })).text()), 2400);
-            log("the feed says", TO);
-          } else if (phase === "update") {
-            // The app checks at start, then every four hours: start the installed FROM again rather than wait.
-            const ui = await launch(), old = pid();
-            log("running", onDisk(), "PID", old); assert.equal(onDisk(), FROM);
-            await until("the update offer", () => ui.run("document.querySelector('[data-testid=restart-to-update]').getClientRects().length > 0"), 900);
-            shot("2-ready"); log("update downloaded, still", onDisk());
-            if (ROUTE === "button") await ui.run("void document.querySelector('[data-testid=restart-to-update]').click()").catch(() => {});
-            else assert.equal(ps(`(Get-Process -Id ${old}).CloseMainWindow()`), "True");
-            log("route:", ROUTE);
-            const now = await until("the restart", () => { const p = pid(); return p && p !== old && p; }, 240);
-            assert.equal(onDisk(), TO); log("restarted by the installer:", onDisk(), "PID", old, "->", now);
-            const signature = ps("(Get-AuthenticodeSignature $env:EXE).Status");
-            log("signature", signature); assert.equal(signature, "Valid");
-            await sleep(5000); assert.equal(pid(), now); shot("3-restarted");
-          } else {
-            (await check(TO)).close(); shot("4-to");
-          }
-          process.exit(0);
-          JS
-          node --version && node --check drive.mjs
-      - name: FROM is installed and running
-        run: node drive.mjs from
-      - name: Wait for TO on the feed
-        run: node drive.mjs wait
-      - name: Update and restart
-        run: node drive.mjs update
-      - name: TO after the update
-        run: node drive.mjs to
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with: { name: "windows-update-${{ matrix.route }}", path: proof-*.png, if-no-files-found: ignore }
+  update-mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - from: 0.1.6-3b99b495
+            sha: 6d27306090247deffabd9c6b7971a32dd6fdb977f44253fdd8c6f119bf4096f7
+          - from: 0.1.7-cd6c8a42
+            sha: 9434a366c8bb6e4820f8de91c0fc2ed421920e29ac3e0563d790d63d872fc524
+    runs-on: macos-15
+    env:
+      FROM: ${{ matrix.from }}
+      FROM_SHA: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the earlier version and the new one's feed
+        run: |
+          set -o pipefail
+          file() { curl -fsS -o "$2" "${FEED_URL%/}/$(printf %s "$1" | sed 's/ /%20/g')"; }
+          file "viggovet-connect-$FROM.dmg" old.dmg
+          echo "$FROM_SHA  old.dmg" | shasum -a 256 -c
+          mkdir feed && file latest-mac.yml feed/latest-mac.yml
+          sed -nE 's/^ *- url: (.*)$/\1/p' feed/latest-mac.yml | while read -r name; do file "$name" "feed/$name"; done
+          test "$(shasum -a 256 feed/*.dmg | cut -d' ' -f1)" = '${{ inputs.dmg_sha256 }}'
+      - name: Install the earlier version, then let it update
+        run: |
+          app="/Applications/viggoVet Connect.app"
+          hdiutil attach -nobrowse -mountpoint /tmp/connect old.dmg
+          ditto "/tmp/connect/viggoVet Connect.app" "$app"
+          hdiutil detach /tmp/connect
+          node scripts/update-test.mjs "$app" feed
+          spctl -a -vv "$app"
