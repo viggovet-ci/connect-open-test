@@ -12,7 +12,7 @@ $sid = (New-LocalUser tester -Password $secret).SID.Value; Add-LocalGroupMember 
 $cred = [pscredential]::new('tester', $secret); icacls $root /grant 'tester:(OI)(CI)M' /T /Q | Out-Null
 $temp = 'C:\Users\tester\AppData\Local\Temp'; $programs = 'C:\Users\tester\AppData\Local\Programs'
 function As-Tester($exe, $arguments, $in = $temp) {
-    $line = "-NoProfile -File `"$PSScriptRoot\as-tester.ps1`" -Temp `"$in`" -Exe `"$exe`""; if ($arguments) { $line += " -Arguments `"$($arguments -replace '"', '\"')`"" }
+    $line = "-NoProfile -File `"$PSScriptRoot\as-tester.ps1`" -Temp `"$in`" -Exe `"$exe`""; if ($arguments) { $line += " -Arguments `" $($arguments -replace '"', '\"')`"" }
     $p = Start-Process pwsh -Credential $cred -LoadUserProfile -WorkingDirectory $root -WindowStyle Hidden -PassThru -ArgumentList $line -RedirectStandardOutput "$out/tester-$($script:n).txt" -RedirectStandardError "$out/tester-$($script:n)-errors.txt"
     $script:n++; $null = $p.Handle; $p
 }
@@ -41,7 +41,7 @@ function Press($h, $id) { $t = [Drive]::Title($h); [Drive]::Press($h, $id); fore
 function Ended($p, $code, $what) { Must ($p.WaitForExit(90000)) "$what ended"; Must ($p.ExitCode -eq $code) "$what exit code $($p.ExitCode), expected $code" }
 function Clean($where = $temp) { Start-Sleep 2; $left = @(Get-ChildItem $where -Recurse -File -Include ConnectSetup.exe, ConnectWindow.dll -ErrorAction SilentlyContinue); Must (!$left) "no temporary installer or window file left$(if ($left) { ': ' + $left.Name })" }
 function Stop-App { Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep 2 }
-function Owners { @(Get-CimInstance Win32_Process -Filter "Name='viggoVet Connect.exe'" | ForEach-Object { (Invoke-CimMethod $_ GetOwner).User } | Sort-Object -Unique) -join ',' }
+function Owners { @(Get-CimInstance Win32_Process -Filter "Name='viggoVet Connect.exe'" | ForEach-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User } | Sort-Object -Unique) -join ',' }
 function Install($end) {   # Open or Close
     Say "== install, then $end"; $p = As-Tester $install; $h = Page $p 'Open'
     if ($end -eq 'Open') { Press $h 1 } else { Press $h 4 }
@@ -100,4 +100,6 @@ try {
         $a = & $app; Say "installed now: $($a.VersionInfo.ProductVersion)"; Stop-App; Remove $true
     }
     Say "PASSED: $Scenario"
-} catch { Say "STOPPED: $_ at line $($_.InvocationInfo.ScriptLineNumber)"; foreach ($h in [Drive]::Windows()) { [Drive]::Picture($h, "$out/at-the-stop.png") }; exit 1 }
+} catch { $stopped = $true; Say "STOPPED: $_ at line $($_.InvocationInfo.ScriptLineNumber)"; foreach ($h in [Drive]::Windows()) { [Drive]::Picture($h, "$out/at-the-stop.png") } }
+finally { foreach ($w in [Drive]::Foreign) { Say "NOTE: a window of another program: $w" } }
+if ($stopped) { exit 1 }
