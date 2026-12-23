@@ -25,11 +25,17 @@ const installed = () => {
 const running = () => {
   try { return !!(mac ? run("pgrep", "-f", `^${binary}`) : powershell(`(Get-Process '${basename(app, ".exe")}').Id`)); } catch { return false; }
 };
+// What macOS was doing when an install didn't come: its load, Squirrel's processes, its folder and its own log.
+const macInstall = () => {
+  const own = join(homedir(), "Library/Caches/com.viggovet.connect.ShipIt");
+  console.log(execFileSync("sh", ["-c", 'uptime; ps -axo pid,etime,time,command | grep -E "[S]hipIt|[d]itto|[s]yspolicyd|[X]protect"; du -sh "$1"/*; tail -n 40 "$1"/ShipIt_stderr.log; true', "sh", own], { encoding: "utf8" }));
+};
 const until = async (what, seconds, done) => {
   for (let i = 0; i < seconds; i++) {
     if (done()) return console.log(`${new Date().toISOString()} ${what}`);
     await new Promise((next) => setTimeout(next, 1000));
   }
+  if (mac) macInstall();
   throw new Error(`Not within ${seconds} s: ${what} (installed: ${installed()})`);
 };
 const end = () => { try { mac ? run("pkill", "-KILL", "-f", `^${app}/.*|/viggoVet Connect.app/.*/ShipIt com.viggovet.connect`) : run("taskkill", "/F", "/IM", basename(app)); } catch { /* none runs */ } };
