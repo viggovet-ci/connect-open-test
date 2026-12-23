@@ -1,0 +1,20 @@
+name: window-try
+on:
+  workflow_dispatch:
+    inputs:
+      feed_url: { required: true, type: string }
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          $feed = '${{ inputs.feed_url }}'.TrimEnd('/')
+          Invoke-WebRequest "$feed/viggoVet%20Connect%20Setup%200.1.11.exe" -OutFile setup.exe
+          ./proof/installer/on-github.ps1 "$PWD\try.ps1" "$PWD\setup.exe"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: try, path: build/evidence-*, retention-days: 1, if-no-files-found: warn }
