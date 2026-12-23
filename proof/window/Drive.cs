@@ -27,10 +27,13 @@ public static class Drive {
         return all.ToArray();
     }
     // Every other visible top-level window that belongs to an installer or shows Connect's name.
+    public static readonly HashSet<string> Foreign = new HashSet<string>();   // windows of other programs: noted, not a fault
+    static string Program(IntPtr h) { GetWindowThreadProcessId(h, out int pid); try { return System.Diagnostics.Process.GetProcessById(pid).MainModule.FileName; } catch { return ""; } }
     public static string[] Others() {
         var all = new List<string>();
         EnumWindows((h, s) => { var c = new StringBuilder(64); GetClassName(h, c, 64); var t = Text(h);
-            if (IsWindowVisible(h) && c.ToString() != "ConnectSetupWindow" && !c.ToString().StartsWith("Chrome_") && (c.ToString() == "#32770" || t.StartsWith("viggoVet"))) all.Add(c + ": " + t); return true; }, IntPtr.Zero);
+            if (IsWindowVisible(h) && c.ToString() != "ConnectSetupWindow" && !c.ToString().StartsWith("Chrome_") && (c.ToString() == "#32770" || t.StartsWith("viggoVet"))) { var f = Program(h); var l = f + ": " + c + ": " + t;
+                if (f == "" || t.StartsWith("viggoVet") || f.Contains("viggoVet") || f.Contains("Connect") || f.Contains("tester")) all.Add(l); else Foreign.Add(l); } return true; }, IntPtr.Zero);
         return all.ToArray();
     }
     public static string Title(IntPtr h) { return Text(h); }
