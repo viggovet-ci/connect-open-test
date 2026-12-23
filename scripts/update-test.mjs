@@ -6,7 +6,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createReadStream, existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:https";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 const [app, feed] = process.argv.slice(2);
@@ -35,7 +35,10 @@ const until = async (what, seconds, done) => {
 const end = () => { try { mac ? run("pkill", "-KILL", "-f", `^${app}/.*|/viggoVet Connect.app/.*/ShipIt com.viggovet.connect`) : run("taskkill", "/F", "/IM", basename(app)); } catch { /* none runs */ } };
 
 const wanted = versionOf(readFileSync(join(feed, mac ? "latest-mac.yml" : "latest.yml"), "utf8"));
-const address = new URL(/^url:\s*(\S+)/m.exec(readFileSync(join(resources, "app-update.yml"), "utf8"))[1]);
+const config = readFileSync(join(resources, "app-update.yml"), "utf8");
+const address = new URL(/^url:\s*(\S+)/m.exec(config)[1]);
+// electron-updater writes this file once it has checked the download and its signer (DownloadedUpdateHelper.js).
+const accepted = join(mac ? join(homedir(), "Library/Caches") : process.env.LOCALAPPDATA, /^updaterCacheDirName:\s*(\S+)/m.exec(config)[1], "pending", "update-info.json");
 const before = installed();
 if (before === wanted) throw new Error(`${wanted} is installed already.`);
 if (running()) throw new Error("Connect is running; quit it first.");
@@ -55,9 +58,9 @@ await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
 try {
   console.log(`installed ${before}, offered ${wanted}`);
   const first = spawn(binary, [`--host-resolver-rules=MAP ${address.hostname}:443 127.0.0.1:${server.address().port}`,
-    "--ignore-certificate-errors", `--user-data-dir=${join(own, "profile")}`], { stdio: "ignore" });
+    "--ignore-certificate-errors", `--user-data-dir=${join(own, "profile")}`], { stdio: ["ignore", "inherit", "inherit"] }); // it says there why it refuses an update
   await until("the app took the new version from the test address", 180, () => sent.some((name) => /\.(zip|exe)$/.test(name)));
-  await new Promise((next) => setTimeout(next, 10_000)); // it checks the signature, then says it is ready
+  await until("the app accepted it: the download is whole and signed by us", 120, () => existsSync(accepted));
   // As a user's Cmd+Q or window close: the app stays in the tray and installs by itself. No SIGTERM: that ends it
   // at once, and an update after a real end doesn't start the app again.
   mac ? run("osascript", "-l", "JavaScript", "-e", `ObjC.import("AppKit"); $.NSRunningApplication.runningApplicationWithProcessIdentifier(${first.pid}).terminate`)
