@@ -207,6 +207,8 @@ jobs:
             sha: 9434a366c8bb6e4820f8de91c0fc2ed421920e29ac3e0563d790d63d872fc524
           - from: 0.1.8-0fa9dd16
             sha: 3eef27979b17ecee384460200751af7af0debce94c06aaa44707cd692f368362
+          - from: 0.1.10-b132d014
+            sha: e3b26954cc91281be67a1642a9d0df7ce65e5414932055e51822fd8ec007099c
     runs-on: macos-15
     env:
       FROM: ${{ matrix.from }}
