@@ -17,10 +17,11 @@ function As-Tester($exe, $arguments, $in = $temp) {
     $script:n++; $null = $p.Handle; $p
 }
 $p = As-Tester "$env:WINDIR\System32\whoami.exe" '/groups'; $p.WaitForExit(); Must (!(Select-String -Path "$out/tester-0.txt" -Pattern 'S-1-5-32-544' -Quiet)) 'the account is not an administrator'
+$null = As-Tester "$env:WINDIR\System32\ping.exe" '-n 3600 localhost'   # keeps the account signed in, so that its registry stays readable
 $install = (Get-ChildItem "$root/feed/viggoVet Connect Install *.exe").FullName
 $app = { Get-ChildItem $programs -Recurse -File -Filter 'viggoVet Connect.exe' -ErrorAction SilentlyContinue | Select-Object -First 1 }
 function Picture($h, $name) { $f = "$out/$($script:tag)-$name.png"; Say "picture $($script:tag)-${name}: $([Drive]::Picture($h, $f))" }
-# Follows the window until one of the wanted buttons can be pressed; a picture of every page on the way.
+# Follows the window until one of the wanted buttons can be pressed; a picture of every page on the way. No process for a removal: Windows' uninstaller starts a copy of itself and ends at once.
 function Page($p, $button, $seconds = 240) {
     $end = (Get-Date).AddSeconds($seconds); $last = ''
     while ((Get-Date) -lt $end) {
@@ -28,10 +29,11 @@ function Page($p, $button, $seconds = 240) {
         foreach ($h in [Drive]::Windows()) {
             $t = [Drive]::Title($h)
             if ($t -ne $last) { $last = $t; Say "page: $t"; Must ($t -notmatch '[A-Z]:\\|Nullsoft|NSIS') 'no path and no NSIS line in its text'; Start-Sleep -Milliseconds 60; Picture $h (($t -replace '^viggoVet Connect - |\..*$', '') -replace '\W+', '-') }
+            if ([Drive]::Title($h) -ne $last) { continue }
             if ([Drive]::Button($h, 1) -eq $button) { Start-Sleep -Milliseconds 400; return $h }
             if ([Drive]::Button($h, 1)) { Say "FAIL: waiting for '$button', the page offers '$([Drive]::Button($h, 1))'"; throw 'another page' }
         }
-        if ($p.HasExited) { throw "ended with $($p.ExitCode) before '$button'" }
+        if ($p -and $p.HasExited) { throw "ended with $($p.ExitCode) before '$button'" }
         Start-Sleep -Milliseconds 40
     }
     throw "no '$button' within $seconds s"
@@ -55,10 +57,10 @@ function Uninstaller {
 function Remove($cancelFirst) {
     $exe, $arg = Uninstaller; $a = & $app
     if ($cancelFirst) {
-        Say '== removal, Cancel'; $p = As-Tester $exe $arg; $h = Page $p 'Remove'; Must ([Drive]::Button($h, 2) -eq 'Cancel') 'the second button is Cancel'; Must ([Drive]::Focus($h) -eq 2) 'the keyboard stands on Cancel'
+        Say '== removal, Cancel'; $p = As-Tester $exe $arg; $h = Page $null 'Remove'; Must ([Drive]::Button($h, 2) -eq 'Cancel') 'the second button is Cancel'; Must ([Drive]::Focus($h) -eq 2) 'the keyboard stands on Cancel'
         Press $h 2; Must ($p.WaitForExit(60000)) 'the question closed'; Start-Sleep 2; Must ((Test-Path $a.FullName) -and (Test-Path $exe)) 'Connect is still installed'; Clean
     }
-    Say '== removal'; $p = As-Tester $exe $arg; $h = Page $p 'Remove'; Press $h 1; $h = Page $p 'Close'
+    Say '== removal'; $p = As-Tester $exe $arg; $h = Page $null 'Remove'; Press $h 1; $h = Page $null 'Close'
     Must ([Drive]::Title($h) -match 'was removed') 'the window says it was removed'; Press $h 1; Must ($p.WaitForExit(60000)) 'the removal ended'; Start-Sleep 3
     Must (!(& $app) -and !(Test-Path $exe)) 'app and uninstaller are gone'; Must (!(Owners)) 'Connect no longer runs'; Clean
 }
@@ -76,7 +78,7 @@ try {
         [Drive]::Press($h, 3); Start-Sleep 1; Must ([Drive]::Minimized($h)) 'minimized'; [Drive]::Restore($h); Start-Sleep 1; Must (![Drive]::Minimized($h)) 'back again'; Picture $h 'ready-restored'
         while ([Drive]::Focus($h) -ne 1) { [Drive]::Key($h, 9); Start-Sleep -Milliseconds 300 }; [Drive]::Key($h, 13)
         Ended $p 0 'the installer (Open by the Enter key)'; Start-Sleep 12; Must ((Owners) -eq 'tester') 'Open started Connect for the standard account'; Clean
-        Say '== step 3 begins: Cancel, while Connect runs'; $exe, $arg = Uninstaller; $p = As-Tester $exe $arg; $h = Page $p 'Remove'; Must ([Drive]::Focus($h) -eq 2) 'the keyboard stands on Cancel'; Press $h 2; $null = $p.WaitForExit(60000); Start-Sleep 2; Must ((Test-Path $exe) -and (Owners) -eq 'tester') 'after Cancel Connect is installed and still runs'; Clean
+        Say '== step 3 begins: Cancel, while Connect runs'; $exe, $arg = Uninstaller; $p = As-Tester $exe $arg; $h = Page $null 'Remove'; Must ([Drive]::Focus($h) -eq 2) 'the keyboard stands on Cancel'; Press $h 2; $null = $p.WaitForExit(60000); Start-Sleep 2; Must ((Test-Path $exe) -and (Owners) -eq 'tester') 'after Cancel Connect is installed and still runs'; Clean
         Say '== step 4: Connect started as administrator'; Stop-App; $a = & $app; $files = { (Get-ChildItem $a.DirectoryName -Recurse -File | Get-FileHash | ForEach-Object { "$($_.Hash) $($_.Path)" } | Sort-Object) -join "`n" }; $before = & $files
         $null = Start-Process $a.FullName -PassThru; Start-Sleep 15; Must ((Owners) -and (Owners) -ne 'tester') 'Connect runs for the administrator'
         $script:tag = 'admin'; $p = As-Tester $exe ("$arg _?=$($a.DirectoryName)").Trim(); $h = Page $p 'Remove'; Press $h 1; $h = Page $p 'Close'; Must ([Drive]::Title($h) -match "Removal didn't finish.*Close Connect") "the window says that the removal didn't finish"; Press $h 1
@@ -96,7 +98,7 @@ try {
     if ($Scenario -eq 'update') {
         Say '== step 5: the automatic update from 0.1.11'; $p = As-Tester (Get-Command pwsh).Source "-NoProfile -File $root\proof\installer\update.ps1 -Baseline $root\other -Feed $root\quiet -DisposableAccount"; $shown = 0
         while (!$p.WaitForExit(50)) { if ([Drive]::Windows() -or [Drive]::Others()) { $shown++; foreach ($h in [Drive]::Windows()) { Picture $h "unwanted-$shown" } } }
-        Get-ChildItem "$out/tester-1*.txt" | Get-Content | ForEach-Object { Say "  $_" }; Must ($p.ExitCode -eq 0) 'the update and the restart passed'; Must (!$shown) 'no installer or removal window appeared'
+        Get-ChildItem "$out/tester-2*.txt" | Get-Content | ForEach-Object { Say "  $_" }; Must ($p.ExitCode -eq 0) 'the update and the restart passed'; Must (!$shown) 'no installer or removal window appeared'
         $a = & $app; Say "installed now: $($a.VersionInfo.ProductVersion)"; Stop-App; Remove $true
     }
     Say "PASSED: $Scenario"
