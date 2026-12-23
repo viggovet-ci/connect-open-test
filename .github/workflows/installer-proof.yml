@@ -1,0 +1,54 @@
+# The Windows installer proof (#2393, proof/installer/README.md) on two fresh hosted Windows machines, each run as a new
+# standard account (proof/installer/on-github.ps1). devops copies this file to .github/workflows/, and proof/installer/
+# and scripts/update-test.mjs, into viggovet-ci's public repository, runs it by hand, and takes everything away after.
+# No secret: the signed files come from the public test folder that no installed Connect reads.
+name: installer-proof
+on:
+  workflow_dispatch:
+    inputs:
+      feed_url: { description: 'The test folder', required: true, type: string }
+      exe_sha256: { description: 'sha256 of the candidate installer', required: true, type: string }
+      window: { description: 'File name of the signed test window', required: true, type: string }
+      window_sha256: { description: 'Its sha256', required: true, type: string }
+      baseline: { description: 'File name of the 0.1.11 installer', required: true, type: string }
+      baseline_sha256: { description: 'Its sha256', required: true, type: string }
+permissions:
+  contents: read
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [install, update]
+    runs-on: windows-latest
+    defaults: { run: { shell: pwsh } }
+    env:
+      FEED_URL: ${{ inputs.feed_url }}
+      EXE_SHA: ${{ inputs.exe_sha256 }}
+      WINDOW: ${{ inputs.window }}
+      WINDOW_SHA: ${{ inputs.window_sha256 }}
+      BASELINE: ${{ inputs.baseline }}
+      BASELINE_SHA: ${{ inputs.baseline_sha256 }}
+      SCENARIO: ${{ matrix.scenario }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download the signed files and check them
+        run: |
+          function Get-File($from, $to, $sha) {
+            Invoke-WebRequest "$($env:FEED_URL.TrimEnd('/'))/$([uri]::EscapeDataString($from))" -OutFile $to
+            if ($sha -and (Get-FileHash $to -Algorithm SHA256).Hash -ne $sha) { throw "FAIL: the sha256 of $to differs" }
+          }
+          New-Item -ItemType Directory feed, other | Out-Null
+          Get-File latest.yml feed/latest.yml
+          $name = [regex]::Match((Get-Content -Raw feed/latest.yml), '(?m)^path: (.+)$').Groups[1].Value.Trim()
+          Get-File $name "feed/$name" $env:EXE_SHA
+          Get-File "$name.blockmap" "feed/$name.blockmap"
+          if ($env:SCENARIO -eq 'install') { Get-File $env:WINDOW other/ManualProof.exe $env:WINDOW_SHA }
+          else { Get-File $env:BASELINE 'other/viggoVet Connect Setup 0.1.11.exe' $env:BASELINE_SHA }
+      - name: Run the scenario as a standard account
+        run: |
+          $what = if ($env:SCENARIO -eq 'install') { "-ManualProof '$PWD\other\ManualProof.exe'" } else { "-Baseline '$PWD\other'" }
+          ./proof/installer/on-github.ps1 "$PWD\proof\installer\run.ps1" "$what -Feed '$PWD\feed' -DisposableAccount"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: 'evidence-${{ matrix.scenario }}', path: build/evidence-*, retention-days: 1, if-no-files-found: warn }
