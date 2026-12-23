@@ -1,0 +1,64 @@
+# The code test on fresh VMs (scripts/code-test.mjs, #2453): the signed installer from our test folder, installed as a
+# user would, shows the QR code to link a phone and stays open. devops copies this file to .github/workflows/ and
+# the script to scripts/, in viggovet-ci's public repository, and runs it by hand. No secret.
+name: code-test
+run-name: code test ${{ inputs.dmg_sha256 }}
+on:
+  workflow_dispatch:
+    inputs:
+      feed_url: { description: 'The test folder, never the address installed apps read', required: true }
+      exe_sha256: { description: 'sha256 of the Windows installer', required: true }
+      dmg_sha256: { description: 'sha256 of the Mac installer', required: true }
+permissions:
+  contents: read
+env:
+  FEED_URL: ${{ inputs.feed_url }}
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          SHA: ${{ inputs.dmg_sha256 }}
+        run: |
+          set -o pipefail
+          file() { curl -fsS -o "$2" "${FEED_URL%/}/$(printf %s "$1" | sed 's/ /%20/g')"; }
+          file latest-mac.yml latest-mac.yml
+          file "$(sed -nE 's/^ *- url: (.*\.dmg)$/\1/p' latest-mac.yml)" connect.dmg
+          echo "$SHA  connect.dmg" | shasum -a 256 -c
+          app="/Applications/viggoVet Connect.app"
+          hdiutil attach -nobrowse -mountpoint /tmp/connect connect.dmg
+          ditto "/tmp/connect/viggoVet Connect.app" "$app"
+          hdiutil detach /tmp/connect
+          spctl -a -vv "$app"
+          node scripts/code-test.mjs "$app"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          SHA: ${{ inputs.exe_sha256 }}
+        run: |
+          $feed = $env:FEED_URL.TrimEnd('/')
+          function Get-File($from, $to) { Invoke-WebRequest "$feed/$([uri]::EscapeDataString($from))" -OutFile $to }
+          Get-File latest.yml latest.yml
+          Get-File ([regex]::Match((Get-Content -Raw latest.yml), '(?m)^path: (.+)$').Groups[1].Value.Trim()) setup.exe
+          if ((Get-FileHash setup.exe -Algorithm SHA256).Hash -ne $env:SHA) { throw 'FAIL: the sha256 differs' }
+          if ((Get-AuthenticodeSignature setup.exe).Status -ne 'Valid') { throw 'FAIL: not validly signed' }
+          Start-Process -Wait .\setup.exe -ArgumentList '/S'
+          $app = (Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter 'viggoVet Connect.exe' | Select-Object -First 1).FullName
+          Get-Process 'viggoVet Connect' -ErrorAction SilentlyContinue | Stop-Process -Force
+          Wait-Process 'viggoVet Connect' -ErrorAction SilentlyContinue
+          node scripts/code-test.mjs $app
+          if ($LASTEXITCODE) { throw 'FAIL: the code test' }
